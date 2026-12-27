@@ -39,11 +39,11 @@ if ($LASTEXITCODE -ne 0) { throw "tables.py get failed ($LASTEXITCODE)" }
 
 Set-Location "$root\app"
 & .\gradlew.bat `
-    -PnxApp=peanuts `
-    -PnxAppId=cakhonative `
-    -PnxLabel=cakhonative `
-    -PnxVersion=0.2.3-cakho1 `
-    -PnxPackEngine=fake `
+    "-PnxApp=peanuts" `
+    "-PnxAppId=cakhonative" `
+    "-PnxLabel=cakhonative" `
+    "-PnxVersion=0.2.3-cakho1" `
+    "-PnxPackEngine=fake" `
     "-PnxGames=$($games -join ',')" `
     apk --console=plain
 if ($LASTEXITCODE -ne 0) { throw "gradle apk failed ($LASTEXITCODE)" }
