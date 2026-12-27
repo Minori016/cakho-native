@@ -123,7 +123,9 @@ file(GLOB GFX_C CONFIGURE_DEPENDS ${GFX}/*.c ${GFX}/nvn/*.c ${GFX}/tex/*.c ${GFX
 option(NX_LSFG "Lossless Scaling frame generation (GPL-3.0-or-later)" ON)
 if(NX_LSFG)
   file(GLOB LSFG_C CONFIGURE_DEPENDS ${GFX}/vk_android/lsfg/*.c)
-  list(APPEND GFX_C ${LSFG_C})
+  file(GLOB LSFG_NPU_C CONFIGURE_DEPENDS ${GFX}/vk_android/lsfg/npu/*.c)
+  set_source_files_properties(${LSFG_NPU_C} PROPERTIES COMPILE_OPTIONS "-O2;-w")
+  list(APPEND GFX_C ${LSFG_C} ${LSFG_NPU_C})
 endif()
 # ZeroFG frame generation (third_party/zerofg, ZeroFG 1.3.0, used under Apache-2.0: app/NOTICE.md), the frame generator without Lossless.dll (vka_fg_zerofg.c,
 # DM_FG_BACKEND). On by default; -DNX_ZEROFG=OFF (Gradle -PnxZerofg=false) leaves it out. It rides on the LSFG path's pacing (lsfg/lsfg_pacer.c), so NX_LSFG=OFF leaves

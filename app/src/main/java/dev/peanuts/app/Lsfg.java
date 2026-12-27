@@ -27,7 +27,7 @@ final class Lsfg {
     private Lsfg() {}
 
     /** The places looked in, in order; then the app's own folders */
-    static final String[] KNOWN = {"/storage/emulated/0/Documents/Emulation/bios/Lossless.dll", "/storage/emulated/0/Switch2/Lossless.dll", "/storage/emulated/0/Download/Lossless.dll"};
+    static final String[] KNOWN = {"/storage/emulated/0/Documents/Emulation/bios/Lossless.dll", "/storage/emulated/0/Switch2/Lossless.dll", "/storage/emulated/0/Download/Lossless.dll", "/storage/emulated/0/Download/Lossless.orig.dll"};
     static final int[] MULTS = {2, 3, 4}, TARGETS = {0, 60, 90, 120}, FLOWS = {25, 50, 75, 100};
 
     static File privateCopy(Context c) { return new File(c.getFilesDir(), "lsfg/Lossless.dll"); }
@@ -91,6 +91,62 @@ final class Lsfg {
         try (InputStream in = new FileInputStream(f)) { return in.read() == 'M' && in.read() == 'Z'; } catch (IOException | SecurityException e) { return false; }
     }
 
+    /** True if the PE RCDATA table holds resource 304 (255 + 49, LSFG 3.1 FP16 mipmaps) starting with SPIR-V magic 0x07230203. */
+    private static int rd16(byte[] b, int o) { return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8); }
+    private static int rd32(byte[] b, int o) { return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8) | ((b[o + 2] & 0xff) << 16) | ((b[o + 3] & 0xff) << 24); }
+    private static int rvaToOff(int[] va, int[] vs, int[] raw, int[] rs, int rva) {
+        for (int i = 0; i < va.length; i++) {
+            int span = Math.max(vs[i], rs[i]);
+            if (span > 0 && Integer.compareUnsigned(rva, va[i]) >= 0 && Integer.compareUnsigned(rva - va[i], span) < 0)
+                return raw[i] + (rva - va[i]);
+        }
+        return -1;
+    }
+    private static boolean hasLsfg3Spirv(File f) {
+        if (!looksLikeDll(f) || f.length() > 32_000_000L) return false;
+        try {
+            byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
+            if (b.length < 0x40) return false;
+            int pe = rd32(b, 0x3c);
+            if (pe < 0 || pe + 24 > b.length || rd32(b, pe) != 0x00004550) return false;
+            int nsec = rd16(b, pe + 6), osz = rd16(b, pe + 20), opt = pe + 24;
+            int om = rd16(b, opt);
+            if (om != 0x010b && om != 0x020b) return false;
+            int dd = opt + (om == 0x010b ? 96 : 112);
+            int rrva = rd32(b, dd + 2 * 8);
+            if (rrva == 0) return false;
+            int tab = opt + osz;
+            int[] va = new int[nsec], vs = new int[nsec], raw = new int[nsec], rs = new int[nsec];
+            for (int i = 0; i < nsec; i++) {
+                int s = tab + i * 40;
+                vs[i] = rd32(b, s + 8); va[i] = rd32(b, s + 12); rs[i] = rd32(b, s + 16); raw[i] = rd32(b, s + 20);
+            }
+            int base = rvaToOff(va, vs, raw, rs, rrva);
+            if (base < 0 || base + 16 > b.length) return false;
+            int nt = rd16(b, base + 12) + rd16(b, base + 14);
+            for (int a = 0; a < nt; a++) {
+                int o = base + 16 + a * 8;
+                if (o + 8 > b.length) break;
+                if (rd32(b, o) != 10) continue; // RT_RCDATA
+                int sub = base + (rd32(b, o + 4) & 0x7fffffff);
+                if (sub < 0 || sub + 16 > b.length) return false;
+                int nn = rd16(b, sub + 12) + rd16(b, sub + 14);
+                for (int i = 0; i < nn; i++) {
+                    int e = sub + 16 + i * 8;
+                    if (e + 8 > b.length) break;
+                    if (rd32(b, e) != 304) continue; // 255 + 49
+                    int ldir = base + (rd32(b, e + 4) & 0x7fffffff);
+                    if (ldir < 0 || ldir + 24 > b.length) return false;
+                    int leaf = base + (rd32(b, ldir + 20) & 0x7fffffff);
+                    if (leaf < 0 || leaf + 8 > b.length) return false;
+                    int off = rvaToOff(va, vs, raw, rs, rd32(b, leaf));
+                    return off >= 0 && off + 4 <= b.length && rd32(b, off) == 0x07230203;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static void copy(InputStream in, File to) throws IOException {
         File dir = to.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
@@ -108,18 +164,34 @@ final class Lsfg {
         File ext = c.getExternalFilesDir(null);
         String[] where = ext != null ? new String[KNOWN.length + 1] : KNOWN;
         if (ext != null) { System.arraycopy(KNOWN, 0, where, 0, KNOWN.length); where[KNOWN.length] = new File(ext, "Lossless.dll").getPath(); }
+        File firstDll = null;
+        String firstPath = null;
         for (String p : where) {
             File f = new File(p);
             if (!looksLikeDll(f)) continue;
+            if (firstDll == null) { firstDll = f; firstPath = p; }
+            if (!hasLsfg3Spirv(f)) continue;
             try {
                 if (!copy.isFile() || copy.length() != f.length() || copy.lastModified() != f.lastModified()) {
                     try (InputStream in = new FileInputStream(f)) { copy(in, copy); }
                     copy.setLastModified(f.lastModified());
                 }
-                note = "Lossless.dll from " + p;
+                note = "Lossless.dll (SPIR-V) from " + p;
                 return copy;
             } catch (IOException | SecurityException e) {
                 note = "Lossless.dll at " + p + " could not be copied: " + e.getMessage();
+            }
+        }
+        if (firstDll != null) {
+            try {
+                if (!copy.isFile() || copy.length() != firstDll.length() || copy.lastModified() != firstDll.lastModified()) {
+                    try (InputStream in = new FileInputStream(firstDll)) { copy(in, copy); }
+                    copy.setLastModified(firstDll.lastModified());
+                }
+                note = "Lossless.dll from " + firstPath;
+                return copy;
+            } catch (IOException | SecurityException e) {
+                note = "Lossless.dll at " + firstPath + " could not be copied: " + e.getMessage();
             }
         }
         if (looksLikeDll(copy)) { note = "Lossless.dll: the copy picked earlier"; return copy; }
@@ -138,10 +210,41 @@ final class Lsfg {
         return null;
     }
 
+    /** Extracts bundled libthorflow_skel.so into noBackupFilesDir/npu for FastRPC ADSP_LIBRARY_PATH. */
+    private static File ensureNpuDir(Context c) {
+        File dir = new File(c.getNoBackupFilesDir(), "npu");
+        File params = new File(dir, "params");
+        File skel = new File(dir, "libthorflow_skel.so");
+        File stamp = new File(dir, "skel.stamp");
+        final String want = "v0.2.2-422984";
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        if (!params.isDirectory() && !params.mkdirs()) return null;
+        boolean fresh = skel.isFile() && skel.length() == 422984L && stamp.isFile();
+        if (fresh) {
+            try { fresh = want.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath()), java.nio.charset.StandardCharsets.US_ASCII).trim()); }
+            catch (IOException e) { fresh = false; }
+        }
+        if (!fresh) {
+            try (InputStream in = c.getAssets().open("npu/libthorflow_skel.so")) {
+                copy(in, skel);
+                java.nio.file.Files.write(stamp.toPath(), want.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            } catch (IOException | SecurityException e) {
+                return null;
+            }
+        }
+        return dir;
+    }
+
     /** The host's switches for a run (env.txt lines come after these and win): the DLL when there is one, the choice (DM_LSFG, DM_FG_BACKEND: FrameGenChoice.env), the settings */
     static void env(Context c, String titleId, List<String> env) {
         File dll = find(c);
         if (dll != null) env.add("DM_LSFG_DLL=" + dll.getPath());
+        File npuDir = ensureNpuDir(c);
+        if (npuDir != null) {
+            env.add("DM_LSFG_NPU=1");
+            env.add("DM_LSFG_NPU_DIR=" + npuDir.getPath());
+            env.add("DM_LSFG_NPU_PARAMS=" + new File(npuDir, "params").getPath());
+        }
         env.addAll(FrameGenChoice.env(choice(c, titleId)));
         sentBackend = backendOf(c, titleId);   // what this run started with (push sends a generator only when the choice moves off it)
         env.add("DM_LSFG_MULT=" + multiplier(c));

@@ -11,7 +11,11 @@
 // global memory barriers (Eden's per-image barriers keep the layout GENERAL as well); the pipelines of one pass are made once and shared by the levels that run it; the
 // outputs are the frame generation's own images (vka_framegen.c) instead of the swapchain frames, and their descriptor sets are written when the chain is made
 #include "../vka.h"
+#include "../vka_fg_pace.h"
 #include "lsfg.h"
+#include "npu/lsfg_npu_local.h"
+#include "npu/lsfg_npu_pipe.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,6 +52,12 @@ struct lsfg_chain {
     struct { limg *t1[3], *t2[2], *out1, *out2; struct { VkDescriptorSet first[HIST], sixth[HIST], sets[DELTA_STAGES - 2]; } g[LSFG_GENERATION_SLOTS]; } delta[DELTA_N];
     // generate
     lpass gen_pass; VkDescriptorSet gen_sets[LSFG_GENERATION_SLOTS][LSFG_MAX_GENERATIONS][2]; VkExtent2D out_ext;
+    // Hexagon cDSP Tier 1 acceleration (lsfg/npu)
+    int npu_ready;
+    VkCommandPool npu_pool; VkCommandBuffer npu_mip_cb; VkFence npu_mip_fence;
+    VkBuffer npu_mip_buf; VkDeviceMemory npu_mip_mem; uint8_t *npu_mip_map; size_t npu_mip_off[MIPS];
+    VkBuffer npu_mot_buf; VkDeviceMemory npu_mot_mem; uint8_t *npu_mot_map; size_t npu_mot_img_bytes, npu_mot_img_stride;
+    lsfg_npu_xfer npu_xfer;
 };
 
 // Entry points the replay's table (vka.h) does not carry
@@ -186,6 +196,8 @@ static void run(VkCommandBuffer cb, const lpass *p, VkDescriptorSet s, uint32_t 
 #define PASS(p, id, ...) do { const lbind b_[] = {__VA_ARGS__}; pass_new(c, p, mods, id, b_, (int)(sizeof b_ / sizeof b_[0])); } while (0)
 
 static VkExtent2D halve(VkExtent2D e) { return (VkExtent2D){(e.width + 1) >> 1, (e.height + 1) >> 1}; }
+
+static void npu_chain_init(lsfg_chain *c);
 
 // ---------- The chain ----------
 lsfg_chain *lsfg_chain_new(const lsfg_modules *mods, VkExtent2D ext, float flow_scale, VkImage outs[LSFG_MAX_GENERATIONS], VkImageView out_views[LSFG_MAX_GENERATIONS]) {
@@ -373,8 +385,218 @@ lsfg_chain *lsfg_chain_new(const lsfg_modules *mods, VkExtent2D ext, float flow_
         if (r) { VRED("lsfg: layout setup: %d", r); c->bad = 1; }
     }
     if (c->bad) { lsfg_chain_free(c); return NULL; }
-    VLOG("lsfg: chain %ux%u, flow %ux%u (scale %.2f): %d images, %d constant blocks", ext.width, ext.height, c->flow_ext.width, c->flow_ext.height, flow_scale, c->nimg, c->nubo);
+    npu_chain_init(c);
+    VLOG("lsfg: chain %ux%u, flow %ux%u (scale %.2f): %d images, %d constant blocks%s", ext.width, ext.height, c->flow_ext.width, c->flow_ext.height, flow_scale, c->nimg, c->nubo,
+         c->npu_ready ? " [NPU Tier 1 ready]" : "");
     return c;
+}
+
+// ---------- Hexagon cDSP Tier 1 (lsfg/npu, DM_LSFG_NPU=1) ----------
+enum { NPU_SLOTS = 3 };
+static pthread_mutex_t g_npu_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_npu_probed, g_npu_dsp_ok, g_npu_dll_ok;
+static char g_npu_dsp_dir[512], g_npu_params_dir[512], g_npu_dll_path[512];
+static lsfg_npu_local_config g_npu_cfg;
+static lsfg_npu_local_status g_npu_st;
+static lsfg_npu_pipe *g_npu_pipe;
+
+static void npu_log_cb(void *ctx, const char *line) { (void)ctx; VLOG("lsfg-npu: %s", line); }
+static int npu_fence_step(void *f) { return (int)vk.vkWaitForFences(V.dev, 1, (VkFence *)f, VK_TRUE, 100000000ull); }
+
+static int npu_buf_new(VkDeviceSize sz, VkBufferUsageFlags usage, VkBuffer *buf, VkDeviceMemory *mem, uint8_t **map) {
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .usage = usage};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, buf);
+    VkMemoryRequirements mr = {0}; if (!r) vk.vkGetBufferMemoryRequirements(V.dev, *buf, &mr);
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
+    if (!r && t == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, mem);
+    if (!r) r = vk.vkBindBufferMemory(V.dev, *buf, *mem, 0);
+    void *p = NULL;
+    if (!r) r = vk.vkMapMemory(V.dev, *mem, 0, VK_WHOLE_SIZE, 0, &p);
+    if (r) {
+        if (*buf) vk.vkDestroyBuffer(V.dev, *buf, NULL);
+        if (*mem) vk.vkFreeMemory(V.dev, *mem, NULL);
+        *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE; *map = NULL;
+        return 0;
+    }
+    *map = (uint8_t *)p;
+    return 1;
+}
+
+static size_t npu_mot_off(const lsfg_chain *c, unsigned slot, unsigned g, unsigned img) {
+    return (((size_t)(slot % NPU_SLOTS) * LSFG_NPU_GENS + g) * LSFG_NPU_IMAGES + img) * c->npu_mot_img_stride;
+}
+
+static int npu_global_ready(void) {
+    const char *en = getenv("DM_LSFG_NPU");
+    if (!en || !atoi(en)) return 0;
+    const char *dsp = getenv("DM_LSFG_NPU_DIR");
+    const char *par = getenv("DM_LSFG_NPU_PARAMS");
+    const char *dll = getenv("DM_LSFG_DLL");
+    if (!dsp || !*dsp || !par || !*par || !dll || !*dll) return 0;
+    pthread_mutex_lock(&g_npu_mu);
+    if (!g_npu_probed) {
+        g_npu_probed = 1;
+        snprintf(g_npu_dsp_dir, sizeof g_npu_dsp_dir, "%s", dsp);
+        snprintf(g_npu_params_dir, sizeof g_npu_params_dir, "%s", par);
+        lsfg_npu_local_config_init(&g_npu_cfg);
+        g_npu_cfg.dsp_dir = g_npu_dsp_dir;
+        g_npu_cfg.params_dir = g_npu_params_dir;
+        const char *ce = getenv("DM_LSFG_NPU_CORNER");
+        g_npu_cfg.corner = ce ? atoi(ce) : -1;
+        g_npu_cfg.log = npu_log_cb;
+        memset(&g_npu_st, 0, sizeof g_npu_st);
+        int rc = lsfg_npu_local_probe(&g_npu_cfg, &g_npu_st);
+        g_npu_dsp_ok = (rc == LSFG_NPU_LOCAL_OK && g_npu_st.have_dsp);
+        VLOG("lsfg-npu: probe state=%d rc=%d hvx128=%d vtcm=%lld MB (%s)", rc, g_npu_st.rc, g_npu_st.dsp.hvx128,
+             (long long)(g_npu_st.dsp.vtcm_bytes >> 20), g_npu_st.reason);
+        if (g_npu_dsp_ok) {
+            lsfg_npu_host h = {.log = npu_log_cb};
+            g_npu_pipe = lsfg_npu_pipe_new(&h);
+            if (g_npu_pipe) {
+                lsfg_npu_pipe_set_connect(g_npu_pipe, lsfg_npu_local_open, &g_npu_cfg);
+                if (!lsfg_npu_pipe_start(g_npu_pipe)) g_npu_dsp_ok = 0;
+            } else g_npu_dsp_ok = 0;
+        }
+    }
+    if (g_npu_dsp_ok && strcmp(g_npu_dll_path, dll) != 0) {
+        if (g_npu_pipe) lsfg_npu_pipe_close(g_npu_pipe);
+        snprintf(g_npu_dll_path, sizeof g_npu_dll_path, "%s", dll);
+        g_npu_cfg.dll_path = g_npu_dll_path;
+        char why[200] = "";
+        g_npu_dll_ok = lsfg_npu_local_check_dll(&g_npu_cfg, why, sizeof why);
+        if (!g_npu_dll_ok) VLOG("lsfg-npu: DLL rejected for NPU (%s); falling back to GPU", why);
+        else VLOG("lsfg-npu: DLL accepted for LSFG 3.1 NPU (%s)", g_npu_dll_path);
+    }
+    int ok = g_npu_dsp_ok && g_npu_dll_ok && g_npu_pipe != NULL;
+    pthread_mutex_unlock(&g_npu_mu);
+    return ok;
+}
+
+static void npu_chain_init(lsfg_chain *c) {
+    if (!npu_global_ready()) return;
+    uint32_t fw = c->flow_ext.width, fh = c->flow_ext.height, fit_w = 0, fit_h = 0;
+    int fits = lsfg_npu_local_flow_fits(&g_npu_st, LSFG_NPU_MODEL_3, fw, fh, &fit_w, &fit_h);
+    if (fits <= 0) { VLOG("lsfg-npu: flow %ux%u does not fit in VTCM (max %ux%u); using GPU", fw, fh, fit_w, fit_h); return; }
+    uint32_t ow = c->gamma[MIPS - 1].out->ext.width, oh = c->gamma[MIPS - 1].out->ext.height;
+    if (ow != ((fw + 1) / 2 + 1) / 2 || oh != ((fh + 1) / 2 + 1) / 2) { VLOG("lsfg-npu: motion size mismatch; using GPU"); return; }
+    memset(&c->npu_xfer, 0, sizeof c->npu_xfer);
+    c->npu_xfer.ow = ow; c->npu_xfer.oh = oh;
+    size_t mip_tot = 0;
+    for (int l = 0; l < MIPS; l++) {
+        uint32_t lw = c->mip[l]->ext.width, lh = c->mip[l]->ext.height;
+        c->npu_xfer.w[l] = lw; c->npu_xfer.h[l] = lh;
+        c->npu_mip_off[l] = mip_tot;
+        mip_tot += ((size_t)lw * lh + 255u) & ~(size_t)255u;
+    }
+    c->npu_mot_img_bytes = (size_t)ow * oh * 8u;
+    c->npu_mot_img_stride = (c->npu_mot_img_bytes + 255u) & ~(size_t)255u;
+    size_t mot_tot = (size_t)NPU_SLOTS * LSFG_NPU_GENS * LSFG_NPU_IMAGES * c->npu_mot_img_stride;
+    if (!npu_buf_new(mip_tot, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &c->npu_mip_buf, &c->npu_mip_mem, &c->npu_mip_map) ||
+        !npu_buf_new(mot_tot, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &c->npu_mot_buf, &c->npu_mot_mem, &c->npu_mot_map)) {
+        VLOG("lsfg-npu: staging buffer alloc failed; using GPU");
+        return;
+    }
+    for (int l = 0; l < MIPS; l++) c->npu_xfer.mip[l] = c->npu_mip_map + c->npu_mip_off[l];
+    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
+    VkResult r = vk.vkCreateCommandPool(V.dev, &pi, NULL, &c->npu_pool);
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = c->npu_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (!r) r = vk.vkAllocateCommandBuffers(V.dev, &ai, &c->npu_mip_cb);
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (!r) r = vk.vkCreateFence(V.dev, &fi, NULL, &c->npu_mip_fence);
+    if (r) { VLOG("lsfg-npu: command pool/fence init failed (%d); using GPU", r); return; }
+    c->npu_ready = 1;
+    VLOG("lsfg-npu: Tier 1 armed for flow %ux%u (fit %ux%u, mot %ux%u, mip %.1f KB, mot %.1f KB/slot)",
+         fw, fh, fit_w, fit_h, ow, oh, mip_tot / 1024.0, (LSFG_NPU_GENS * LSFG_NPU_IMAGES * c->npu_mot_img_stride) / 1024.0);
+}
+
+int lsfg_chain_npu_ready(lsfg_chain *c) { return c && c->npu_ready; }
+
+int lsfg_chain_npu_frame(lsfg_chain *c, VkCommandBuffer cb, unsigned slot, uint64_t count,
+                         VkImage src, int cx, int cy, int cw, int ch, int raw_copy, int warm, size_t ng) {
+    if (!c || !c->npu_ready) return -1;
+    VkCommandBuffer mcb = c->npu_mip_cb;
+    vk.vkResetFences(V.dev, 1, &c->npu_mip_fence);
+    vk.vkResetCommandBuffer(mcb, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkBeginCommandBuffer(mcb, &bi);
+    vka_barrier(mcb);
+    VkImage fin = c->frames[count % 2]->img;
+    if (raw_copy) {
+        VkImageCopy cp = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
+        vk.vkCmdCopyImage(mcb, src, VK_IMAGE_LAYOUT_GENERAL, fin, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    } else {
+        VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {cw, ch, 1}}};
+        vk.vkCmdBlitImage(mcb, src, VK_IMAGE_LAYOUT_GENERAL, fin, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    }
+    barrier(mcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    run(mcb, &c->mip_pass, c->mip_sets[count % 2], groups(c->flow_ext.width, 6), groups(c->flow_ext.height, 6));
+    barrier(mcb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (int l = 0; l < MIPS; l++) {
+        VkBufferImageCopy bc = {c->npu_mip_off[l], 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {c->npu_xfer.w[l], c->npu_xfer.h[l], 1}};
+        vk.vkCmdCopyImageToBuffer(mcb, c->mip[l]->img, VK_IMAGE_LAYOUT_GENERAL, c->npu_mip_buf, 1, &bc);
+    }
+    VkBufferMemoryBarrier bmb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .buffer = c->npu_mip_buf, .offset = 0, .size = VK_WHOLE_SIZE};
+    vk.vkCmdPipelineBarrier(mcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bmb, 0, NULL);
+    vk.vkEndCommandBuffer(mcb);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &mcb};
+    pthread_mutex_lock(&V.qmu);
+    VkResult sr = vk.vkQueueSubmit(V.q, 1, &si, c->npu_mip_fence);
+    pthread_mutex_unlock(&V.qmu);
+    if (sr == VK_ERROR_DEVICE_LOST) { vka_device_lost("lsfg-npu mip submit"); return -2; }
+    if (sr != VK_SUCCESS) return -2;
+    VkResult wr = (VkResult)vka_fg_wait_bounded(npu_fence_step, vka_hung, &c->npu_mip_fence, VK_TIMEOUT);
+    if (wr != VK_SUCCESS) {
+        if (wr == VK_ERROR_DEVICE_LOST) vka_device_lost("lsfg-npu mip fence");
+        return -2;
+    }
+
+    int svc = lsfg_npu_pipe_service(g_npu_pipe, &c->npu_xfer, 0, NULL, NULL, NULL);
+    if (svc && lsfg_npu_pipe_motion_ok(g_npu_pipe)) {
+        size_t cap = lsfg_npu_pipe_gen_cap(g_npu_pipe);
+        if (warm && (ng == 0 || ng <= cap)) {
+            for (unsigned g = 0; g < LSFG_NPU_GENS; g++)
+                for (unsigned m = 0; m < LSFG_NPU_IMAGES; m++)
+                    c->npu_xfer.mot[g][m] = (uint16_t *)(c->npu_mot_map + npu_mot_off(c, slot, g, m));
+            int ng_ask = ng > 0 ? (int)ng : 1;
+            lsfg_npu_pipe_post(g_npu_pipe, 0, count, &c->npu_xfer, 0, 500, 0, ng_ask);
+            lsfg_npu_answer ans;
+            int ok = lsfg_npu_pipe_join(g_npu_pipe, &ans);
+            lsfg_npu_pipe_mot_release(g_npu_pipe, 0);
+            if (ok) {
+                int produced = (ng > 0 && ans.sets >= (int)ng) ? (int)ng : 0;
+                lsfg_npu_pipe_account(g_npu_pipe, &ans, produced, ans.ms[2]);
+                if (lsfg_npu_pipe_frames(g_npu_pipe) >= 120) lsfg_npu_pipe_log(g_npu_pipe, 1);
+                if (ng == 0 || produced == 0) return 0;
+                limg *mimgs[LSFG_NPU_IMAGES] = {c->gamma[MIPS - 1].out, c->delta[DELTA_N - 1].out1, c->delta[DELTA_N - 1].out2};
+                for (size_t g = 0; g < ng; g++) {
+                    for (unsigned m = 0; m < LSFG_NPU_IMAGES; m++) {
+                        VkBufferImageCopy bc = {npu_mot_off(c, slot, (unsigned)g, m), 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {c->npu_xfer.ow, c->npu_xfer.oh, 1}};
+                        vk.vkCmdCopyBufferToImage(cb, c->npu_mot_buf, mimgs[m]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+                    }
+                    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                    size_t gslot = gen_slot(ng, g);
+                    run(cb, &c->gen_pass, c->gen_sets[gslot][g][count % 2], groups(c->out_ext.width, 4), groups(c->out_ext.height, 4));
+                    if (g + 1 < ng)
+                        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                }
+                return (int)ng;
+            }
+            lsfg_npu_pipe_drop(g_npu_pipe, "frame run failed", 0);
+        }
+    }
+    // Fallback while NPU opens, when multiplier exceeds NPU timestamps, or after an NPU drop.
+    if (warm) lsfg_chain_shared(c, cb, count);
+    for (size_t g = 0; g < ng; g++) lsfg_chain_generate(c, cb, count, ng, g);
+    return (int)ng;
 }
 
 static void pass_free(lpass *p) {
@@ -384,6 +606,13 @@ static void pass_free(lpass *p) {
 }
 void lsfg_chain_free(lsfg_chain *c) {
     if (!c) return;
+    if (c->npu_ready && g_npu_pipe) lsfg_npu_pipe_close(g_npu_pipe);
+    if (c->npu_mip_fence) vk.vkDestroyFence(V.dev, c->npu_mip_fence, NULL);
+    if (c->npu_pool) lk.vkDestroyCommandPool(V.dev, c->npu_pool, NULL);
+    if (c->npu_mip_buf) vk.vkDestroyBuffer(V.dev, c->npu_mip_buf, NULL);
+    if (c->npu_mip_mem) vk.vkFreeMemory(V.dev, c->npu_mip_mem, NULL);
+    if (c->npu_mot_buf) vk.vkDestroyBuffer(V.dev, c->npu_mot_buf, NULL);
+    if (c->npu_mot_mem) vk.vkFreeMemory(V.dev, c->npu_mot_mem, NULL);
     for (int i = 0; i < c->nimg; i++) {
         if (c->imgs[i].view) vk.vkDestroyImageView(V.dev, c->imgs[i].view, NULL);
         if (c->imgs[i].img) vk.vkDestroyImage(V.dev, c->imgs[i].img, NULL);
